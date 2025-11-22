@@ -1,0 +1,7 @@
+project_id = "hbrnxyactaivkgnwlldn"
+
+[functions.generate-partner-image]
+verify_jwt = true
+
+[functions.chat-with-partner]
+verify_jwt = true
