@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">VirtualDating</string>
+    <string name="title_activity_main">VirtualDating</string>
+    <string name="package_name">com.secombes.virtualdating</string>
+    <string name="custom_url_scheme">com.secombes.virtualdating</string>
+</resources>

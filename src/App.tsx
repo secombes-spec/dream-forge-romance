@@ -1,31 +1,59 @@
-import React, { useState } from 'react';
-// Attention aux chemins d'import, vérifie qu'ils correspondent à tes dossiers
-import CreatePartner from './pages/Questionnaire'; 
-import ChatPage from './pages/Chat'; 
+import { useEffect, useState } from 'react';
+import { Routes, Route, Navigate, useNavigate } from 'react-router-dom';
+import { supabase } from '@/integrations/supabase/client';
+import { Session } from '@supabase/supabase-js';
+import { Loader2 } from 'lucide-react';
+
+// Import des pages
+import Index from './pages/Index'; // C'est votre liste de partenaires (image fournie)
+import CreatePartner from './pages/Questionnaire';
+import Chat from './pages/Chat';
+import Auth from './pages/Auth';
 
 function App() {
-  // Si on a un ID, on affiche le Chat, sinon le Questionnaire
-  const [currentPartnerId, setCurrentPartnerId] = useState<string | null>(null);
+  const [session, setSession] = useState<Session | null>(null);
+  const [loading, setLoading] = useState(true);
 
-  // Fonction appelée quand la création est finie
-  const handlePartnerCreated = (id: string) => {
-    console.log("Partenaire créé avec ID:", id);
-    setCurrentPartnerId(id);
-  };
+  useEffect(() => {
+    supabase.auth.getSession().then(({ data: { session } }) => {
+      setSession(session);
+      setLoading(false);
+    });
 
-  // Fonction pour revenir à l'accueil (optionnel)
-  const handleBack = () => {
-    setCurrentPartnerId(null);
-  };
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
+      setSession(session);
+    });
+
+    return () => subscription.unsubscribe();
+  }, []);
+
+  if (loading) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-pink-50">
+        <Loader2 className="w-8 h-8 animate-spin text-pink-500" />
+      </div>
+    );
+  }
 
   return (
-    <div>
-      {currentPartnerId ? (
-        <ChatPage partnerId={currentPartnerId} onBack={handleBack} />
+    <Routes>
+      {/* Si pas connecté, on force vers /auth */}
+      {!session ? (
+        <>
+          <Route path="/auth" element={<Auth />} />
+          <Route path="*" element={<Navigate to="/auth" replace />} />
+        </>
       ) : (
-        <CreatePartner onPartnerCreated={handlePartnerCreated} />
+        /* Si connecté, on a accès à tout */
+        <>
+          <Route path="/" element={<Index />} /> {/* La liste des partenaires */}
+          <Route path="/questionnaire" element={<CreatePartner onPartnerCreated={(id) => window.location.href = `/chat/${id}`} />} />
+          <Route path="/chat/:partnerId" element={<Chat />} />
+          {/* Redirection par défaut vers l'accueil */}
+          <Route path="*" element={<Navigate to="/" replace />} />
+        </>
       )}
-    </div>
+    </Routes>
   );
 }
 
