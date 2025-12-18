@@ -3,126 +3,128 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2.7.1";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type"
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
 };
 
 serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
   try {
-    const { partnerId } = await req.json();
+    const { partnerId, scenarioContext } = await req.json();
+    const REPLICATE_API_TOKEN = Deno.env.get("REPLICATE_API_TOKEN");
+    const OPENAI_API_KEY = Deno.env.get("OPENAI_API_KEY");
+
+    if (!REPLICATE_API_TOKEN) throw new Error("Clé REPLICATE manquante");
+
     const supabase = createClient(
       Deno.env.get("SUPABASE_URL") ?? "",
       Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? ""
     );
-    const REPLICATE_API_TOKEN = Deno.env.get("REPLICATE_API_TOKEN");
 
-    // 1. Infos
-    const { data: partner } = await supabase
-      .from("virtual_partners")
-      .select("love_level, image_prompt, environment, user_id")
-      .eq("id", partnerId)
-      .single();
-
-    if (!partner) throw new Error("Partner not found");
-
-    // 2. DÉTECTION DU TYPE (Humain ou Fantasy ?)
-    // On a stocké le tag [FANTASY] ou [HUMAN] au début du prompt dans create-partner
-    const isFantasy = partner.image_prompt.includes("[FANTASY]");
-    // On nettoie le prompt pour enlever ce tag technique
-    const cleanPhysicalDNA = partner.image_prompt.replace("[FANTASY]", "").replace("[HUMAN]", "").trim();
-
-    // 3. Style & Bouche
-    let styleKeywords = "";
-    let mouthInstruction = "";
-
-    if (isFantasy) {
-        styleKeywords = "Cinematic movie still, sci-fi masterpiece, special effects, 8k";
-        // Pour les aliens, on force souvent la bouche ouverte pour voir les crocs/dents
-        if (cleanPhysicalDNA.includes("teeth") || cleanPhysicalDNA.includes("fangs")) {
-            mouthInstruction = ", mouth slightly open showing teeth";
-        }
-    } else {
-        styleKeywords = "Raw photo, film grain, realistic texture, fujifilm, unpolished";
+    // 1. Initialisation Bucket
+    const { data: buckets } = await supabase.storage.listBuckets();
+    if (!buckets?.find(b => b.name === 'partner_gallery')) {
+        await supabase.storage.createBucket('partner_gallery', { public: true });
     }
 
-    // 4. Expression
-    const lvl = partner.love_level;
-    let expression = `Neutral expression${mouthInstruction}`;
-    if (lvl >= 20) expression = `Slight smile${mouthInstruction}, looking at viewer`;
-    if (lvl >= 50) expression = `Happy warm smile${mouthInstruction}`;
-    if (lvl >= 80) expression = "Excited, laughing";
-    if (lvl === 100) expression = "Crying of joy, overwhelming emotion";
+    const { data: partner } = await supabase.from("virtual_partners").select("*").eq("id", partnerId).single();
+    if (!partner) throw new Error("Partner not found");
 
-    // 5. Cadrages (Toujours variés et larges)
-    const framings = [
-        "Medium shot, waist-up, camera distance 2m",
-        "Cowboy shot (from knees up), camera distance 3m", 
-        "Full body shot, standing, camera distance 4m",
-        "Wide angle candid shot",
-        "Sitting pose, full body visible"
-    ];
-    const randomFraming = framings[Math.floor(Math.random() * framings.length)];
-    const poses = ["standing", "leaning", "walking", "posing", "relaxed"];
-    const randomPose = poses[Math.floor(Math.random() * poses.length)];
+    // 2. SCAN VISUEL (Récupération ou Création)
+    let visualDescription = partner.visual_description;
 
-    // 6. Prompt FINAL
-    const prompt = `${randomFraming}. ${cleanPhysicalDNA}, ${randomPose}, in ${partner.environment}. ${expression}. ${styleKeywords}.`;
+    if (!visualDescription && OPENAI_API_KEY) {
+        // Logique de scan (inchangée, permet de fixer le visage)
+        const { data: firstImage } = await supabase.from("partner_images").select("image_url").eq("partner_id", partnerId).order("created_at", { ascending: true }).limit(1).single();
+        const refUrl = firstImage?.image_url || partner.image_url;
 
-    // 7. Replicate
-    const output = await fetch("https://api.replicate.com/v1/models/black-forest-labs/flux-dev/predictions", {
+        if (refUrl) {
+            try {
+                const analysisRes = await fetch("https://api.openai.com/v1/chat/completions", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json", Authorization: `Bearer ${OPENAI_API_KEY}` },
+                    body: JSON.stringify({
+                        model: "gpt-4o",
+                        messages: [
+                            { role: "system", content: "Describe physical traits: Age, Ethnicity, Eye color, Hair style/color, Body shape. Dense prompt." },
+                            { role: "user", content: [{ type: "image_url", image_url: { url: refUrl } }] }
+                        ],
+                        max_tokens: 100
+                    })
+                });
+                const analysisData = await analysisRes.json();
+                visualDescription = analysisData.choices?.[0]?.message?.content;
+                if (visualDescription) await supabase.from("virtual_partners").update({ visual_description: visualDescription }).eq("id", partnerId);
+            } catch (e) { console.error("Scan failed", e); }
+        }
+    }
+
+    if (!visualDescription) visualDescription = `young ${partner.ethnicity} woman, ${partner.age} years old, ${partner.hair_color} hair`;
+
+    // 3. PROMPT
+    const prompt = `Photo of ${visualDescription}. Wearing ${partner.style}. ${scenarioContext ? `In ${scenarioContext}. Medium shot.` : `Close up portrait.`} High quality, 8k.`;
+    console.log("PROMPT:", prompt);
+
+    // 4. APPEL API CORRECT (L'URL MAGIQUE)
+    // On utilise l'endpoint du MODELE, pas l'endpoint générique. Plus besoin de Version ID.
+    const response = await fetch("https://api.replicate.com/v1/models/black-forest-labs/flux-schnell/predictions", {
       method: "POST",
-      headers: { Authorization: `Bearer ${REPLICATE_API_TOKEN}`, "Content-Type": "application/json" },
+      headers: { Authorization: `Token ${REPLICATE_API_TOKEN}`, "Content-Type": "application/json" },
       body: JSON.stringify({
         input: { 
             prompt, 
-            aspect_ratio: "2:3", 
-            output_format: "webp", 
-            output_quality: 100,
-            guidance_scale: 3.5
+            aspect_ratio: "1:1",
+            go_fast: true,
+            megapixels: "1",
+            output_format: "webp",
+            disable_safety_checker: true 
         }
       })
     });
+
+    if (response.status !== 201) {
+        const txt = await response.text();
+        throw new Error(`Replicate API Error (${response.status}): ${txt}`);
+    }
+
+    const prediction = await response.json();
     
-    const prediction = await output.json();
-    if (!output.ok || !prediction.urls) throw new Error("Replicate Error");
-    
-    let replicateUrl = null;
+    // VERIFICATION CRITIQUE : C'est ici que tu avais l'erreur "undefined reading get"
+    if (!prediction || !prediction.urls || !prediction.urls.get) {
+        console.error("Invalid API Response:", prediction);
+        throw new Error("L'API Replicate a répondu un format inattendu (pas d'URL de suivi).");
+    }
+
+    let resultUrl = null;
     let attempts = 0;
-    while (attempts < 60 && !replicateUrl) {
+    
+    while (attempts < 60 && !resultUrl) {
         await new Promise(r => setTimeout(r, 1000));
-        const check = await fetch(prediction.urls.get, { headers: { Authorization: `Bearer ${REPLICATE_API_TOKEN}` }});
+        const check = await fetch(prediction.urls.get, { headers: { Authorization: `Token ${REPLICATE_API_TOKEN}` } });
         const checkData = await check.json();
-        if (checkData.status === 'succeeded') replicateUrl = checkData.output[0];
-        else if (checkData.status === 'failed') break;
+        if (checkData.status === 'succeeded') resultUrl = checkData.output[0];
+        else if (checkData.status === 'failed') throw new Error(checkData.error || "Generation failed");
         attempts++;
     }
-    if (!replicateUrl) throw new Error("Timeout");
 
-    // 8. Stockage
-    const imageResponse = await fetch(replicateUrl);
-    const imageBlob = await imageResponse.blob();
-    const fileName = `${partner.user_id}/${Date.now()}.webp`;
-    const { error: uploadError } = await supabase.storage
-        .from('partner-photos')
-        .upload(fileName, imageBlob, { contentType: 'image/webp', upsert: false });
+    if (!resultUrl) throw new Error("Timeout");
 
-    if (uploadError) throw new Error("Upload Error");
-    const { data: { publicUrl } } = supabase.storage.from('partner-photos').getPublicUrl(fileName);
+    // 5. Sauvegarde
+    const imageRes = await fetch(resultUrl);
+    const imageBlob = await imageRes.blob();
+    const fileName = `${partnerId}/${Date.now()}.webp`;
 
-    await supabase.from("partner_images").insert({
-        partner_id: partnerId,
-        image_url: publicUrl,
-        love_level: lvl
-    });
-    
-    if (randomFraming.includes("Selfie") || randomFraming.includes("Close-up") || randomFraming.includes("Medium")) {
-        await supabase.from("virtual_partners").update({ image_url: publicUrl }).eq("id", partnerId);
-    }
+    const { error: uploadError } = await supabase.storage.from('partner_gallery').upload(fileName, imageBlob, { contentType: 'image/webp', upsert: false });
+    if (uploadError) throw new Error("Storage Error: " + uploadError.message);
+
+    const { data: { publicUrl } } = supabase.storage.from('partner_gallery').getPublicUrl(fileName);
+
+    await supabase.from('partner_images').insert({ partner_id: partnerId, image_url: publicUrl, love_level: partner.love_level || 0 });
 
     return new Response(JSON.stringify({ imageUrl: publicUrl }), { headers: { ...corsHeaders, "Content-Type": "application/json" } });
 
-  } catch (e) {
-    return new Response(JSON.stringify({ error: e.message }), { status: 500, headers: corsHeaders });
+  } catch (error) {
+    console.error("Critical Error:", error);
+    return new Response(JSON.stringify({ error: error.message }), { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } });
   }
 });
