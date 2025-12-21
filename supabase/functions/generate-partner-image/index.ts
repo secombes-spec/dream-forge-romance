@@ -11,10 +11,9 @@ serve(async (req) => {
 
   try {
     const { partnerId, scenarioContext } = await req.json();
-    const REPLICATE_API_TOKEN = Deno.env.get("REPLICATE_API_TOKEN");
     const OPENAI_API_KEY = Deno.env.get("OPENAI_API_KEY");
 
-    if (!REPLICATE_API_TOKEN) throw new Error("Clé REPLICATE manquante");
+    if (!OPENAI_API_KEY) throw new Error("Clé OPENAI_API_KEY manquante");
 
     const supabase = createClient(
       Deno.env.get("SUPABASE_URL") ?? "",
@@ -30,101 +29,131 @@ serve(async (req) => {
     const { data: partner } = await supabase.from("virtual_partners").select("*").eq("id", partnerId).single();
     if (!partner) throw new Error("Partner not found");
 
-    // 2. SCAN VISUEL (Récupération ou Création)
+    // =================================================================
+    // ÉTAPE 1 : RÉCUPÉRATION / CRÉATION DE LA RÉFÉRENCE (Prompt Maître)
+    // =================================================================
     let visualDescription = partner.visual_description;
 
-    if (!visualDescription && OPENAI_API_KEY) {
-        // Logique de scan (inchangée, permet de fixer le visage)
-        const { data: firstImage } = await supabase.from("partner_images").select("image_url").eq("partner_id", partnerId).order("created_at", { ascending: true }).limit(1).single();
+    // Si on n'a pas encore le "Prompt Maître" en base, on doit le créer
+    if (!visualDescription) {
+        console.log("🔍 Pas de description de référence. Recherche de la 1ère image...");
+
+        // On cherche l'image la plus ancienne (Reference Image)
+        const { data: firstImage } = await supabase
+            .from("partner_images")
+            .select("image_url")
+            .eq("partner_id", partnerId)
+            .order("created_at", { ascending: true })
+            .limit(1)
+            .single();
+
         const refUrl = firstImage?.image_url || partner.image_url;
 
         if (refUrl) {
-            try {
-                const analysisRes = await fetch("https://api.openai.com/v1/chat/completions", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json", Authorization: `Bearer ${OPENAI_API_KEY}` },
-                    body: JSON.stringify({
-                        model: "gpt-4o",
-                        messages: [
-                            { role: "system", content: "Describe physical traits: Age, Ethnicity, Eye color, Hair style/color, Body shape. Dense prompt." },
-                            { role: "user", content: [{ type: "image_url", image_url: { url: refUrl } }] }
-                        ],
-                        max_tokens: 100
-                    })
-                });
-                const analysisData = await analysisRes.json();
-                visualDescription = analysisData.choices?.[0]?.message?.content;
-                if (visualDescription) await supabase.from("virtual_partners").update({ visual_description: visualDescription }).eq("id", partnerId);
-            } catch (e) { console.error("Scan failed", e); }
+            console.log("📸 Image de référence trouvée, analyse par GPT-4o...");
+            // On demande à GPT-4o de créer le prompt parfait pour DALL-E 3
+            const visionRes = await fetch("https://api.openai.com/v1/chat/completions", {
+                method: "POST",
+                headers: { "Content-Type": "application/json", Authorization: `Bearer ${OPENAI_API_KEY}` },
+                body: JSON.stringify({
+                    model: "gpt-4o",
+                    messages: [
+                        {
+                            role: "system",
+                            content: "You are an expert prompt engineer for DALL-E 3. Your task is to analyze a face and create a generic, consistent physical description. Focus ONLY on permanent traits: Age, Ethnicity, Skin tone, Face shape, Eye color & shape, Hair color & style & length, Body type. Do NOT describe the clothes or the background. The output must be a concise paragraph describing the person."
+                        },
+                        {
+                            role: "user",
+                            content: [{ type: "image_url", image_url: { url: refUrl } }]
+                        }
+                    ],
+                    max_tokens: 200
+                })
+            });
+
+            const visionData = await visionRes.json();
+            visualDescription = visionData.choices?.[0]?.message?.content;
+            console.log("✅ Description générée :", visualDescription);
+
+            // On sauvegarde ce "Prompt Maître" pour toujours
+            if (visualDescription) {
+                await supabase.from("virtual_partners").update({ visual_description: visualDescription }).eq("id", partnerId);
+            }
+        } else {
+            // Fallback si vraiment aucune image n'existe (rare)
+            visualDescription = `A beautiful ${partner.age} year old ${partner.ethnicity} woman with ${partner.hair_color} hair.`;
         }
     }
 
-    if (!visualDescription) visualDescription = `young ${partner.ethnicity} woman, ${partner.age} years old, ${partner.hair_color} hair`;
+    // =================================================================
+    // ÉTAPE 2 : GÉNÉRATION DALL-E 3 (Avec le Prompt Maître)
+    // =================================================================
+    
+    // Construction du Prompt Final
+    // On combine : [Description Physique Fixe] + [Contexte Variable] + [Style]
+    let fullPrompt = "";
+    const style = `wearing ${partner.style}`;
+    
+    if (scenarioContext) {
+        fullPrompt = `Photo of ${visualDescription}. She is ${style}. 
+        CONTEXT: ${scenarioContext}. 
+        FRAMING: Wide shot or Full body shot to show the environment. 
+        STYLE: Realistic lifestyle photography, natural lighting, high quality.`;
+    } else {
+        fullPrompt = `Photo of ${visualDescription}. She is ${style}. 
+        FRAMING: Close-up portrait looking at camera. 
+        STYLE: High quality portrait photography.`;
+    }
 
-    // 3. PROMPT
-    const prompt = `Photo of ${visualDescription}. Wearing ${partner.style}. ${scenarioContext ? `In ${scenarioContext}. Medium shot.` : `Close up portrait.`} High quality, 8k.`;
-    console.log("PROMPT:", prompt);
+    console.log("🎨 Generating with DALL-E 3:", fullPrompt);
 
-    // 4. APPEL API CORRECT (L'URL MAGIQUE)
-    // On utilise l'endpoint du MODELE, pas l'endpoint générique. Plus besoin de Version ID.
-    const response = await fetch("https://api.replicate.com/v1/models/black-forest-labs/flux-schnell/predictions", {
-      method: "POST",
-      headers: { Authorization: `Token ${REPLICATE_API_TOKEN}`, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        input: { 
-            prompt, 
-            aspect_ratio: "1:1",
-            go_fast: true,
-            megapixels: "1",
-            output_format: "webp",
-            disable_safety_checker: true 
-        }
-      })
+    const dalleRes = await fetch("https://api.openai.com/v1/images/generations", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${OPENAI_API_KEY}` },
+        body: JSON.stringify({
+            model: "dall-e-3",
+            prompt: fullPrompt,
+            n: 1,
+            size: "1024x1792", // Format PORTRAIT (Vertical) idéal pour les photos de plain-pied
+            quality: "hd",     // Qualité max
+            style: "natural"   // Important pour éviter l'effet "plastique/3D" de DALL-E
+        })
     });
 
-    if (response.status !== 201) {
-        const txt = await response.text();
-        throw new Error(`Replicate API Error (${response.status}): ${txt}`);
-    }
-
-    const prediction = await response.json();
+    const dalleData = await dalleRes.json();
     
-    // VERIFICATION CRITIQUE : C'est ici que tu avais l'erreur "undefined reading get"
-    if (!prediction || !prediction.urls || !prediction.urls.get) {
-        console.error("Invalid API Response:", prediction);
-        throw new Error("L'API Replicate a répondu un format inattendu (pas d'URL de suivi).");
+    if (dalleData.error) {
+        throw new Error(`DALL-E Error: ${dalleData.error.message}`);
     }
 
-    let resultUrl = null;
-    let attempts = 0;
-    
-    while (attempts < 60 && !resultUrl) {
-        await new Promise(r => setTimeout(r, 1000));
-        const check = await fetch(prediction.urls.get, { headers: { Authorization: `Token ${REPLICATE_API_TOKEN}` } });
-        const checkData = await check.json();
-        if (checkData.status === 'succeeded') resultUrl = checkData.output[0];
-        else if (checkData.status === 'failed') throw new Error(checkData.error || "Generation failed");
-        attempts++;
-    }
+    const tempUrl = dalleData.data[0].url;
 
-    if (!resultUrl) throw new Error("Timeout");
-
-    // 5. Sauvegarde
-    const imageRes = await fetch(resultUrl);
+    // =================================================================
+    // ÉTAPE 3 : SAUVEGARDE
+    // =================================================================
+    const imageRes = await fetch(tempUrl);
     const imageBlob = await imageRes.blob();
-    const fileName = `${partnerId}/${Date.now()}.webp`;
+    const fileName = `${partnerId}/${Date.now()}.png`;
 
-    const { error: uploadError } = await supabase.storage.from('partner_gallery').upload(fileName, imageBlob, { contentType: 'image/webp', upsert: false });
-    if (uploadError) throw new Error("Storage Error: " + uploadError.message);
+    const { error: uploadError } = await supabase.storage
+      .from('partner_gallery')
+      .upload(fileName, imageBlob, { contentType: 'image/png', upsert: false });
+
+    if (uploadError) throw new Error("Upload Error: " + uploadError.message);
 
     const { data: { publicUrl } } = supabase.storage.from('partner_gallery').getPublicUrl(fileName);
 
-    await supabase.from('partner_images').insert({ partner_id: partnerId, image_url: publicUrl, love_level: partner.love_level || 0 });
+    await supabase.from('partner_images').insert({
+        partner_id: partnerId,
+        image_url: publicUrl,
+        love_level: partner.love_level || 0,
+    });
 
     return new Response(JSON.stringify({ imageUrl: publicUrl }), { headers: { ...corsHeaders, "Content-Type": "application/json" } });
 
   } catch (error) {
-    console.error("Critical Error:", error);
+    console.error("Error:", error);
+    // On renvoie l'erreur proprement au frontend
     return new Response(JSON.stringify({ error: error.message }), { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } });
   }
 });
