@@ -20,7 +20,7 @@ serve(async (req) => {
       Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? ""
     );
 
-    // 1. Initialisation Bucket
+    // Initialisation du Bucket (au cas où)
     const { data: buckets } = await supabase.storage.listBuckets();
     if (!buckets?.find(b => b.name === 'partner_gallery')) {
         await supabase.storage.createBucket('partner_gallery', { public: true });
@@ -30,15 +30,15 @@ serve(async (req) => {
     if (!partner) throw new Error("Partner not found");
 
     // =================================================================
-    // ÉTAPE 1 : RÉCUPÉRATION / CRÉATION DE LA RÉFÉRENCE (Prompt Maître)
+    // PHASE 1 : RECUPERATION DE L'IDENTITÉ VISUELLE (Le "Scan")
     // =================================================================
     let visualDescription = partner.visual_description;
 
-    // Si on n'a pas encore le "Prompt Maître" en base, on doit le créer
+    // Si on n'a pas encore scanné le visage, on le fait maintenant
     if (!visualDescription) {
-        console.log("🔍 Pas de description de référence. Recherche de la 1ère image...");
+        console.log("🔍 Scan de l'identité visuelle en cours...");
 
-        // On cherche l'image la plus ancienne (Reference Image)
+        // On cherche la photo la plus ancienne (L'Originale qui sert de modèle)
         const { data: firstImage } = await supabase
             .from("partner_images")
             .select("image_url")
@@ -47,11 +47,13 @@ serve(async (req) => {
             .limit(1)
             .single();
 
+        // Fallback : Si pas d'image historique, on utilise l'image de profil actuelle
         const refUrl = firstImage?.image_url || partner.image_url;
 
         if (refUrl) {
-            console.log("📸 Image de référence trouvée, analyse par GPT-4o...");
-            // On demande à GPT-4o de créer le prompt parfait pour DALL-E 3
+            console.log("📸 Analyse de l'image de référence avec GPT-4o...");
+            
+            // On demande à GPT-4o de décrire physiquement la personne pour DALL-E
             const visionRes = await fetch("https://api.openai.com/v1/chat/completions", {
                 method: "POST",
                 headers: { "Content-Type": "application/json", Authorization: `Bearer ${OPENAI_API_KEY}` },
@@ -60,52 +62,52 @@ serve(async (req) => {
                     messages: [
                         {
                             role: "system",
-                            content: "You are an expert prompt engineer for DALL-E 3. Your task is to analyze a face and create a generic, consistent physical description. Focus ONLY on permanent traits: Age, Ethnicity, Skin tone, Face shape, Eye color & shape, Hair color & style & length, Body type. Do NOT describe the clothes or the background. The output must be a concise paragraph describing the person."
+                            content: "You are an expert prompt engineer for DALL-E 3. Analyze the face in the image and write a precise physical description to recreate this exact person. Focus on: Ethnicity, Age, Face shape, Eye color & shape, Nose, Lips, Skin tone, Hair color/style/length. Do NOT describe the clothing or background. Output a single paragraph."
                         },
                         {
                             role: "user",
                             content: [{ type: "image_url", image_url: { url: refUrl } }]
                         }
                     ],
-                    max_tokens: 200
+                    max_tokens: 300
                 })
             });
 
             const visionData = await visionRes.json();
             visualDescription = visionData.choices?.[0]?.message?.content;
-            console.log("✅ Description générée :", visualDescription);
-
-            // On sauvegarde ce "Prompt Maître" pour toujours
+            
+            // On sauvegarde cette description "ADN" pour toujours
             if (visualDescription) {
+                console.log("✅ Identité fixée :", visualDescription);
                 await supabase.from("virtual_partners").update({ visual_description: visualDescription }).eq("id", partnerId);
             }
         } else {
-            // Fallback si vraiment aucune image n'existe (rare)
+            // Sécurité si vraiment aucune image n'existe
             visualDescription = `A beautiful ${partner.age} year old ${partner.ethnicity} woman with ${partner.hair_color} hair.`;
         }
     }
 
     // =================================================================
-    // ÉTAPE 2 : GÉNÉRATION DALL-E 3 (Avec le Prompt Maître)
+    // PHASE 2 : GÉNÉRATION DALL-E 3 (Consistance Maximale)
     // =================================================================
     
-    // Construction du Prompt Final
-    // On combine : [Description Physique Fixe] + [Contexte Variable] + [Style]
+    // On construit le prompt : [Description Fixe] + [Contexte Variable] + [Style]
     let fullPrompt = "";
-    const style = `wearing ${partner.style}`;
+    // On force un style vestimentaire cohérent si le scénario ne précise rien
+    const style = `wearing ${partner.style || "elegant clothes"}`;
     
     if (scenarioContext) {
-        fullPrompt = `Photo of ${visualDescription}. She is ${style}. 
+        // Scène de vie (Date)
+        fullPrompt = `A photo of ${visualDescription}. She is ${style}. 
         CONTEXT: ${scenarioContext}. 
-        FRAMING: Wide shot or Full body shot to show the environment. 
-        STYLE: Realistic lifestyle photography, natural lighting, high quality.`;
+        FRAMING: Medium shot or Wide shot showing the environment. 
+        AESTHETIC: Realistic lifestyle photography, natural lighting, high quality 8k.`;
     } else {
-        fullPrompt = `Photo of ${visualDescription}. She is ${style}. 
-        FRAMING: Close-up portrait looking at camera. 
-        STYLE: High quality portrait photography.`;
+        // Selfie / Portrait simple
+        fullPrompt = `A selfie of ${visualDescription}. She is ${style}. Looking at camera, smiling. High quality.`;
     }
 
-    console.log("🎨 Generating with DALL-E 3:", fullPrompt);
+    console.log("🎨 Génération DALL-E 3 :", fullPrompt);
 
     const dalleRes = await fetch("https://api.openai.com/v1/images/generations", {
         method: "POST",
@@ -114,22 +116,23 @@ serve(async (req) => {
             model: "dall-e-3",
             prompt: fullPrompt,
             n: 1,
-            size: "1024x1792", // Format PORTRAIT (Vertical) idéal pour les photos de plain-pied
-            quality: "hd",     // Qualité max
-            style: "natural"   // Important pour éviter l'effet "plastique/3D" de DALL-E
+            size: "1024x1792", // Format PORTRAIT (Vertical) idéal pour les dates (corps entier)
+            quality: "hd",
+            style: "natural"   // Rendu plus réaliste, moins "plastique"
         })
     });
 
     const dalleData = await dalleRes.json();
     
     if (dalleData.error) {
+        console.error("DALL-E Error:", dalleData.error);
         throw new Error(`DALL-E Error: ${dalleData.error.message}`);
     }
 
     const tempUrl = dalleData.data[0].url;
 
     // =================================================================
-    // ÉTAPE 3 : SAUVEGARDE
+    // PHASE 3 : SAUVEGARDE STORAGE
     // =================================================================
     const imageRes = await fetch(tempUrl);
     const imageBlob = await imageRes.blob();
@@ -152,8 +155,7 @@ serve(async (req) => {
     return new Response(JSON.stringify({ imageUrl: publicUrl }), { headers: { ...corsHeaders, "Content-Type": "application/json" } });
 
   } catch (error) {
-    console.error("Error:", error);
-    // On renvoie l'erreur proprement au frontend
+    console.error("Critical Error:", error);
     return new Response(JSON.stringify({ error: error.message }), { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } });
   }
 });
