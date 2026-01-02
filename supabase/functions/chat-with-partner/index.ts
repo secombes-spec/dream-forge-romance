@@ -6,18 +6,17 @@ const corsHeaders = {
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type"
 };
 
-// ... (Les constantes RELATIONSHIP_STAGES restent identiques) ...
 const RELATIONSHIP_STAGES = [
-  { max: 10, name: "L'Inconnue", prompt: "Tu es polie, distante et réservée. Tu ne te livres pas encore." },
-  { max: 20, name: "La Curieuse", prompt: "Tu es intriguée. Tu poses des questions pour apprendre à le connaître, mais reste sage." },
-  { max: 30, name: "La Copine", prompt: "Tu es amicale, tu ris, tu utilises des emojis. L'ambiance est détendue et fun." },
-  { max: 40, name: "Le Flirt", prompt: "Tu commences à taquiner, à faire des compliments subtils. Tu cherches à plaire." },
-  { max: 50, name: "Le Trouble", prompt: "Tu es charmée. Parfois tu ne sais plus quoi dire (montre ta gêne). Tu es sensible aux compliments." },
-  { max: 60, name: "L'Attachement", prompt: "Tu te confies sur tes sentiments. Tu admets qu'il te manque quand il n'est pas là." },
-  { max: 70, name: "La Séduction", prompt: "Tu es charmeuse, ta voix (texte) se fait plus grave/suave. Tu fais des allusions à une rencontre physique." },
-  { max: 80, name: "La Passion", prompt: "Tu es passionnée, exclusive. Tu réagis fort émotionnellement. Tu veux toute son attention." },
-  { max: 90, name: "L'Amour", prompt: "Tu es amoureuse. Tu parles de 'nous', tu te projettes. Tu es douce et attentionnée." },
-  { max: 100, name: "L'Âme Sœur", prompt: "C'est l'amour inconditionnel. Tu es totalement dévouée et en fusion avec lui." }
+  { max: 10, name: "L'Inconnue", prompt: "Tu es curieuse mais tu ne te livres pas encore totalement." },
+  { max: 20, name: "La Curieuse", prompt: "Tu poses des questions pour apprendre à le connaître." },
+  { max: 30, name: "La Copine", prompt: "Tu es amicale, tu ris, l'ambiance est détendue et fun." },
+  { max: 40, name: "Le Flirt", prompt: "Tu commences à taquiner, à faire des compliments subtils." },
+  { max: 50, name: "Le Trouble", prompt: "Tu es charmée. Tu es sensible aux compliments." },
+  { max: 60, name: "L'Attachement", prompt: "Tu te confies sur tes sentiments. Il te manque quand il n'est pas là." },
+  { max: 70, name: "La Séduction", prompt: "Tu es charmeuse, ta voix se fait plus suave." },
+  { max: 80, name: "La Passion", prompt: "Tu es passionnée, exclusive. Tu veux toute son attention." },
+  { max: 90, name: "L'Amour", prompt: "Tu es amoureuse. Tu parles de 'nous', tu te projettes." },
+  { max: 100, name: "L'Âme Sœur", prompt: "C'est l'amour inconditionnel. Tu es totalement dévouée." }
 ];
 
 serve(async (req) => {
@@ -39,10 +38,8 @@ serve(async (req) => {
     const conversationHistory = (history || []).reverse();
     const recentHistory = conversationHistory.slice(-6).map(m => `${m.role}: ${m.content}`).join("\n");
 
-    // =================================================================
-    // 2. Le Juge (GPT-4o-mini) - Reste sur OpenAI pour la logique "technique" (moins cher, très fiable en JSON)
-    // =================================================================
-    const judgeSystemPrompt = `Tu es un juge de dating IA. Analyse le message de l'USER.
+    // 2. Le Juge (GPT-4o-mini)
+    const judgeSystemPrompt = `Tu es un juge de dating IA.
     HISTORIQUE : ${recentHistory}
     MESSAGE : "${message}"
 
@@ -54,15 +51,7 @@ serve(async (req) => {
       "is_date_agreed": boolean, 
       "reason": "Motif"
     }
-
-    RÈGLES SCORE :
-    -1 : Insulte, vulgarité.
-    0 : Neutre, factuel, débriefing.
-    1 : Charme, humour, ou PROPOSITION Future.
-
-    RÈGLES DATE (CRUCIAL - TEMPS) :
-    - "is_date_agreed": true UNIQUEMENT si l'utilisateur planifie un RDV FUTUR (ex: "On y va ce soir", "Rdv demain").
-    - "is_date_agreed": FALSE si l'utilisateur parle au PASSÉ (ex: "C'était cool").`;
+    RÈGLES DATE : "is_date_agreed": true SI confirmation d'un RDV FUTUR.`;
 
     const judgeRes = await fetch("https://api.openai.com/v1/chat/completions", {
       method: "POST",
@@ -97,33 +86,28 @@ serve(async (req) => {
 
     const currentStage = RELATIONSHIP_STAGES.find(s => newLoveLevel <= s.max) || RELATIONSHIP_STAGES[RELATIONSHIP_STAGES.length - 1];
 
-    // Triggers
-    const passedThreshold = Math.floor(partner.love_level / 10) < Math.floor(newLoveLevel / 10);
-    const intermediateThreshold = Math.floor(partner.love_level / 5) < Math.floor(newLoveLevel / 5);
-    const shouldTriggerImage = (isDateAgreed && !!dateLocation) || ((intermediateThreshold || passedThreshold) && scoreChange > 0);
-    const shouldTriggerAudio = passedThreshold && scoreChange > 0;
+    // TRIGGERS IMAGE (Mode TEST : à chaque +1 de niveau ou RDV)
+    const shouldTriggerImage = (isDateAgreed && !!dateLocation) || (newLoveLevel > partner.love_level);
+    const shouldTriggerAudio = scoreChange > 0 && (newLoveLevel % 10 === 0);
 
-    // =================================================================
-    // 3. Génération Réponse (CLAUDE HAIKU 4.5)
-    // =================================================================
-    // C'est ici que ça change !
-    let systemPrompt = `ROLEPLAY : Tu es ${partner.name}, une femme RÉELLE.
-    RÈGLES :
-    1. TU N'ES PAS UNE IA. Tu es humaine, avec tes émotions.
-    2. Ton style : Naturel, SMS, parfois des fautes de frappe légères, emojis dosés. Pas de phrases robotiques.
-    3. Ton caractère : ${partner.system_prompt || "Charmante et spontanée."}
+    // 3. Génération Réponse (CLAUDE 3.5 HAIKU)
+    let systemPrompt = `Tu es ${partner.name}.
     
-    CONTEXTE RELATIONNEL :
-    - Niveau : ${newLoveLevel}/100 ("${currentStage.name}").
-    - Attitude : ${currentStage.prompt}
+    TON CARACTÈRE : ${partner.system_prompt || "Charmante."}
+    NIVEAU RELATION : ${newLoveLevel}/100.
     
-    ACTIONS :
-    ${isDateAgreed && dateLocation ? `- [ACTION] : Tu es ravie du rendez-vous ! Confirme pour "${dateLocation}".` : ''}
-    ${shouldTriggerImage ? `- [ACTION] : Tu envoies une photo (le système l'ajoutera, dis juste un truc du genre "Tiens regarde ça..." ou "Je t'envoie une photo").` : ''}`;
+    INSTRUCTIONS CRITIQUES DE FORMAT :
+    1. C'est une conversation SMS/Chat réelle.
+    2. INTERDICTION STRICTE d'utiliser des astérisques (*) ou parenthèses pour décrire des actions.
+    3. NE DIS PAS : *sourit*, *te regarde*, *rougit*. C'est INTERDIT.
+    4. Écris UNIQUEMENT ce que tu dis. Si tu ressens une émotion, utilise un emoji ou dis-le avec des mots.
+    5. Fais des phrases courtes.
     
-    if (currentUserName) systemPrompt += `\nL'utilisateur s'appelle ${currentUserName}.`;
+    ${isDateAgreed && dateLocation ? `- [ACTION] : Confirme le RDV pour "${dateLocation}".` : ''}
+    ${shouldTriggerImage ? `- [ACTION] : Envoie une photo (dis juste "Tiens regarde..." ou "Je t'envoie ça").` : ''}`;
+    
+    if (currentUserName) systemPrompt += `\nIl s'appelle ${currentUserName}.`;
 
-    // Appel à Anthropic (Claude 4.5 Haiku)
     const anthropicRes = await fetch("https://api.anthropic.com/v1/messages", {
       method: "POST",
       headers: {
@@ -132,7 +116,7 @@ serve(async (req) => {
         "content-type": "application/json"
       },
       body: JSON.stringify({
-        model: "claude-haiku-4-5", // L'ID officiel pour Haiku 4.5
+        model: "claude-3-5-haiku-latest", 
         max_tokens: 400,
         system: systemPrompt,
         messages: [
@@ -143,11 +127,7 @@ serve(async (req) => {
     });
 
     const anthropicData = await anthropicRes.json();
-    
-    if (anthropicData.error) {
-        throw new Error("Anthropic Error: " + anthropicData.error.message);
-    }
-
+    if (anthropicData.error) throw new Error("Anthropic Error: " + anthropicData.error.message);
     const aiResponse = anthropicData.content[0].text;
 
     // 4. Sauvegardes
@@ -158,14 +138,6 @@ serve(async (req) => {
 
     if (newLoveLevel !== partner.love_level) {
       await supabase.from("virtual_partners").update({ love_level: newLoveLevel }).eq("id", partnerId);
-      await supabase.from("love_level_history").insert({
-        partner_id: partnerId,
-        old_value: partner.love_level,
-        new_value: newLoveLevel,
-        change_amount: newLoveLevel - partner.love_level,
-        reason: evaluation.reason,
-        message_content: message
-      });
     }
 
     return new Response(JSON.stringify({

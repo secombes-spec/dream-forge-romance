@@ -3,199 +3,158 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2.7.1";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type"
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
 };
-
-function cleanJson(text: string) {
-  try {
-    let clean = text.replace(/```json/g, "").replace(/```/g, "").trim();
-    const firstOpen = clean.indexOf("{");
-    const lastClose = clean.lastIndexOf("}");
-    if (firstOpen !== -1 && lastClose !== -1) {
-      clean = clean.substring(firstOpen, lastClose + 1);
-    }
-    return JSON.parse(clean);
-  } catch (e) {
-    console.error("JSON Parse Error on:", text);
-    throw new Error("OpenAI a renvoyé un format illisible.");
-  }
-}
 
 serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
   try {
-    // 0. SÉCURITÉ
+    // 1. ON RÉCUPÈRE TOUT LE BODY D'ABORD POUR DEBUGGER
+    const body = await req.json();
+    console.log("DEBUG - BODY REÇU DU FRONTEND :", JSON.stringify(body));
+
+    // 2. EXTRACTION ROBUSTE (On gère plusieurs orthographes possibles au cas où)
+    // Le front envoie peut-être "hairColor" ou "cheveux" au lieu de "hair_color"
+    const age = body.age;
+    const ethnicity = body.ethnicity || body.origine || "origine inconnue";
+    const hair_color = body.hair_color || body.hairColor || body.cheveux || body.hair || "couleur indéfinie";
+    const eye_color = body.eye_color || body.eyeColor || body.yeux || body.eyes || "couleur indéfinie";
+    const style = body.style || body.style_vestimentaire || "casual";
+    const details = body.details || body.divers || ""; // <--- C'est ici pour l'anneau dans le nez !
+    const userId = body.userId;
+
     const supabase = createClient(
       Deno.env.get("SUPABASE_URL") ?? "",
       Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? ""
     );
-    const authHeader = req.headers.get('Authorization');
-    if (!authHeader) throw new Error("Token manquant");
-    const token = authHeader.replace('Bearer ', '');
-    const { data: { user }, error: userError } = await supabase.auth.getUser(token);
-    if (userError || !user) throw new Error("Utilisateur invalide");
-    const userId = user.id; 
-
-    const { gender, age, hairColor, eyeColor, ethnicity, environment, style, other } = await req.json();
     const OPENAI_API_KEY = Deno.env.get("OPENAI_API_KEY");
-    const REPLICATE_API_TOKEN = Deno.env.get("REPLICATE_API_TOKEN");
 
-    // 1. CRÉATION DU PERSONNAGE (OpenAI)
-    // Prompt renforcé pour le prénom
-    const analysisPrompt = `
-    Crée un personnage de dating UNIQUE basé sur :
-    Sexe: ${gender}, Age: ${age}, Origine: ${ethnicity}, Divers: "${other}".
-    
-    TES TÂCHES :
-    1. Détermine le TYPE : "HUMAN" (réaliste) ou "FANTASY" (alien, monstre, elfe...).
-    2. INVENTE un Prénom ("name") : Il doit être beau, original et correspondre à l'origine/espèce. Pas de "Inconnu".
-    3. Rédige le Prompt Système ("system_prompt") : Personnalité riche, consciente de son physique.
-    
-    Réponds UNIQUEMENT avec le JSON suivant :
-    { 
-      "type": "HUMAN ou FANTASY", 
-      "name": "Prénom Inventé Ici", 
-      "system_prompt": "Tu es [Prénom]..." 
-    }
-    `;
-
-    const analysisRes = await fetch("https://api.openai.com/v1/chat/completions", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${OPENAI_API_KEY}`, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        model: "gpt-4o-mini", 
-        messages: [{ role: "system", content: "Tu es un créateur de personnages. Tu réponds uniquement en JSON." }, { role: "user", content: analysisPrompt }],
-        temperature: 0.8 // Un peu de créativité pour le nom
-      }),
-    });
-
-    if (!analysisRes.ok) throw new Error(`OpenAI Error: ${analysisRes.statusText}`);
-    const analysisData = await analysisRes.json();
-    const profileData = cleanJson(analysisData.choices[0].message.content);
-
-    // Sécurité Nom
-    const partnerName = profileData.name && profileData.name.length > 1 ? profileData.name : "Partenaire Mystère";
-
-    // 2. ADN PHYSIQUE
-    let directorSystemPrompt = "You are a Visual Director.";
-    let styleInstruction = "";
-
-    if (profileData.type === "FANTASY") {
-        styleInstruction = `
-        SUBJECT IS NON-HUMAN / FANTASY.
-        1. Use terms like "Alien entity", "Humanoid creature", "CGI Masterpiece", "Cinematic".
-        2. If teeth/fangs mentioned -> FORCE "mouth slightly open showing fangs".
-        `;
-    } else {
-        styleInstruction = `
-        SUBJECT IS HUMAN.
-        1. STYLE: Raw photo, film grain, realistic texture, unpolished, fujifilm.
-        `;
-    }
-
-    const visualDirectorPrompt = `
-    Write a PHYSICAL DESCRIPTION for FLUX.
-    Subject: ${gender}, ${age} years old.
-    FEATURES: "${other}".
-    Appearance: ${hairColor} hair, ${eyeColor} eyes, ${ethnicity}.
-    
-    INSTRUCTIONS:
-    ${styleInstruction}
-    
-    Output ONLY the prompt string in English.
-    `;
-
-    const promptRes = await fetch("https://api.openai.com/v1/chat/completions", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${OPENAI_API_KEY}`, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        model: "gpt-4o-mini",
-        messages: [{ role: "system", content: directorSystemPrompt }, { role: "user", content: visualDirectorPrompt }],
-        temperature: 0.7
-      }),
-    });
-    const promptData = await promptRes.json();
-    const physicalDNA = promptData.choices[0].message.content.trim();
-
-    // 3. GÉNÉRATION IMAGE (Replicate)
-    const finalPrompt = `Full body shot, camera distance 3 meters. ${physicalDNA}, wearing ${style}, standing in ${environment}. Looking at camera. Highly detailed, 8k.`;
-
-    const repRes = await fetch("https://api.replicate.com/v1/models/black-forest-labs/flux-dev/predictions", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${REPLICATE_API_TOKEN}`, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        input: { 
-            prompt: finalPrompt,
-            aspect_ratio: "2:3",
-            output_format: "webp",
-            output_quality: 90,
-            guidance_scale: 3.5,
-            safety_tolerance: 5
+    let finalUserId = userId;
+    if (!finalUserId) {
+        const authHeader = req.headers.get('Authorization');
+        if (authHeader) {
+            const { data: { user } } = await supabase.auth.getUser(authHeader.replace('Bearer ', ''));
+            finalUserId = user?.id;
         }
+    }
+    if (!finalUserId) throw new Error("User ID manquant.");
+
+    // 3. PROFIL GPT-4o : On injecte les détails (anneau nez) ici
+    const systemPrompt = `Tu es un expert en création de personnages réalistes.
+    Génère un profil JSON pour une femme de ${age} ans, d'origine ${ethnicity}.
+    
+    CARACTÉRISTIQUES IMPOSÉES :
+    - Cheveux : ${hair_color}
+    - Yeux : ${eye_color}
+    - Détails particuliers à inclure impérativement : ${details} (ex: tatouage, piercing, accessoire...)
+    
+    Consigne : Même si les yeux/cheveux sont atypiques (ex: rouge, vert), traite-les comme des choix esthétiques réels (teinture, lentilles) sur une humaine.
+    
+    JSON : { "name": "Prénom", "system_prompt": "Personnalité incluant les détails physiques", "visual_description": "Description physique précise incluant les détails (nez, accessoires...)", "visual_summary": "Résumé" }`;
+
+    const profileRes = await fetch("https://api.openai.com/v1/chat/completions", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${OPENAI_API_KEY}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-4o",
+        messages: [{ role: "system", content: systemPrompt }],
+        response_format: { type: "json_object" }
+      }),
+    });
+    const profileData = await profileRes.json();
+    const profile = JSON.parse(profileData.choices[0].message.content);
+
+    // 4. IMAGE (gpt-image-1) : On injecte les détails (anneau nez) ici aussi
+    const imagePrompt = `Photorealistic portrait of a real ${age} year old ${ethnicity} human woman. 
+    MANDATORY FEATURES: ${hair_color} hair, ${eye_color} eyes.
+    DISTINCTIVE DETAILS: ${details}.
+    Look details: ${profile.visual_description}. 
+    Outfit: ${style}. 
+    SKIN TEXTURE: Real human skin, natural pores.
+    STYLE: High quality photography, 8k, Fujifilm XT4, natural lighting, sharp focus. 
+    REALISM: This is a real person.`;
+
+    console.log("PROMPT GÉNÉRÉ :", imagePrompt);
+
+    const imageRes = await fetch("https://api.openai.com/v1/images/generations", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${OPENAI_API_KEY}` },
+      body: JSON.stringify({
+        model: "gpt-image-1",
+        prompt: imagePrompt,
+        n: 1,
+        size: "1024x1024"
       })
     });
-    
-    const repData = await repRes.json();
-    if (!repRes.ok) throw new Error("Replicate API Error: " + JSON.stringify(repData));
-    if (repData.error) throw new Error("Replicate Refusal: " + repData.error);
 
-    let replicateUrl = null;
-    let attempts = 0;
-    const getUrl = repData.urls.get;
-    
-    while (attempts < 60 && !replicateUrl) {
-        await new Promise(r => setTimeout(r, 1000));
-        const check = await fetch(getUrl, { headers: { Authorization: `Bearer ${REPLICATE_API_TOKEN}` }});
-        const checkData = await check.json();
-        
-        if (checkData.status === 'succeeded') {
-            replicateUrl = checkData.output[0];
-        } else if (checkData.status === 'failed') {
-            throw new Error("Génération échouée : " + JSON.stringify(checkData.error));
-        }
-        attempts++;
+    const imageData = await imageRes.json();
+
+    if (imageData.error) {
+        console.error("API ERROR:", JSON.stringify(imageData));
+        throw new Error(imageData.error.message);
     }
 
-    if (!replicateUrl) throw new Error("Image timeout");
+    // Récupération Base64
+    const b64Json = imageData.data?.[0]?.b64_json;
+    if (!b64Json) {
+        console.error("Réponse sans b64_json:", JSON.stringify(imageData));
+        throw new Error("L'API n'a pas renvoyé de champ 'b64_json'.");
+    }
 
-    // 4. STOCKAGE
-    const imageResponse = await fetch(replicateUrl);
-    const imageBlob = await imageResponse.blob();
-    const fileName = `${userId}/${Date.now()}.webp`;
-    const { error: uploadError } = await supabase.storage
-        .from('partner-photos')
-        .upload(fileName, imageBlob, { contentType: 'image/webp', upsert: false });
+    // Conversion Base64 -> Blob
+    const binString = atob(b64Json);
+    const len = binString.length;
+    const bytes = new Uint8Array(len);
+    for (let i = 0; i < len; i++) {
+        bytes[i] = binString.charCodeAt(i);
+    }
+    const imageBlob = new Blob([bytes], { type: "image/png" });
 
-    if (uploadError) throw new Error("Upload Error: " + uploadError.message);
+    // Upload Storage
+    const fileName = `profile_${Date.now()}.png`;
 
-    const { data: { publicUrl } } = supabase.storage.from('partner-photos').getPublicUrl(fileName);
-
-    // 5. SAUVEGARDE BDD
-    const storedPrompt = `[${profileData.type}] ${physicalDNA}`;
+    await supabase.storage.createBucket('partner_gallery', { public: true });
     
-    const { data: partner, error } = await supabase.from("virtual_partners").insert({
-        user_id: userId,
-        name: partnerName, // Utilisation du nom généré vérifié
+    const { error: uploadError } = await supabase.storage
+      .from('partner_gallery')
+      .upload(fileName, imageBlob, { contentType: 'image/png', upsert: false });
+
+    if (uploadError) throw new Error("Erreur Upload: " + uploadError.message);
+
+    const { data: { publicUrl } } = supabase.storage.from('partner_gallery').getPublicUrl(fileName);
+
+    // Insertion BDD
+    const { data: partner, error: dbError } = await supabase
+      .from("virtual_partners")
+      .insert({
+        user_id: finalUserId,
+        name: profile.name,
         age: parseInt(age),
-        hair_color: hairColor,
-        eye_color: eyeColor,
         ethnicity: ethnicity,
-        environment: environment,
+        hair_color: hair_color, // On sauvegarde la valeur reçue correctement
+        eye_color: eye_color,   // On sauvegarde la valeur reçue correctement
         style: style,
-        other: other,
-        system_prompt: profileData.system_prompt,
+        system_prompt: profile.system_prompt,
+        visual_description: profile.visual_description,
         image_url: publicUrl,
-        image_prompt: storedPrompt,
+        image_prompt: imagePrompt,
         love_level: 0
-    }).select().single();
+      })
+      .select()
+      .single();
 
-    if (error) throw new Error("Erreur DB Insert: " + error.message);
+    if (dbError) throw new Error(dbError.message);
 
-    return new Response(JSON.stringify({ partnerId: partner.id }), { headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    return new Response(JSON.stringify(partner), { 
+      headers: { ...corsHeaders, "Content-Type": "application/json" } 
+    });
 
-  } catch (e) {
-    console.error("Critical Error:", e);
-    return new Response(JSON.stringify({ error: e.message }), { status: 500, headers: corsHeaders });
+  } catch (error) {
+    console.error("CRITICAL ERROR:", error);
+    return new Response(JSON.stringify({ error: error.message }), { 
+      status: 500, 
+      headers: { ...corsHeaders, "Content-Type": "application/json" } 
+    });
   }
 });

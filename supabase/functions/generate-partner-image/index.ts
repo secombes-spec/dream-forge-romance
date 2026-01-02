@@ -20,7 +20,7 @@ serve(async (req) => {
       Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? ""
     );
 
-    // Initialisation du Bucket (au cas où)
+    // Initialisation Bucket si besoin
     const { data: buckets } = await supabase.storage.listBuckets();
     if (!buckets?.find(b => b.name === 'partner_gallery')) {
         await supabase.storage.createBucket('partner_gallery', { public: true });
@@ -30,112 +30,88 @@ serve(async (req) => {
     if (!partner) throw new Error("Partner not found");
 
     // =================================================================
-    // PHASE 1 : RECUPERATION DE L'IDENTITÉ VISUELLE (Le "Scan")
+    // PHASE 1 : SCAN / IDENTITÉ
     // =================================================================
     let visualDescription = partner.visual_description;
 
-    // Si on n'a pas encore scanné le visage, on le fait maintenant
-    if (!visualDescription) {
-        console.log("🔍 Scan de l'identité visuelle en cours...");
-
-        // On cherche la photo la plus ancienne (L'Originale qui sert de modèle)
-        const { data: firstImage } = await supabase
-            .from("partner_images")
-            .select("image_url")
-            .eq("partner_id", partnerId)
-            .order("created_at", { ascending: true })
-            .limit(1)
-            .single();
-
-        // Fallback : Si pas d'image historique, on utilise l'image de profil actuelle
-        const refUrl = firstImage?.image_url || partner.image_url;
-
-        if (refUrl) {
-            console.log("📸 Analyse de l'image de référence avec GPT-4o...");
-            
-            // On demande à GPT-4o de décrire physiquement la personne pour DALL-E
-            const visionRes = await fetch("https://api.openai.com/v1/chat/completions", {
-                method: "POST",
-                headers: { "Content-Type": "application/json", Authorization: `Bearer ${OPENAI_API_KEY}` },
-                body: JSON.stringify({
-                    model: "gpt-4o",
-                    messages: [
-                        {
-                            role: "system",
-                            content: "You are an expert prompt engineer for DALL-E 3. Analyze the face in the image and write a precise physical description to recreate this exact person. Focus on: Ethnicity, Age, Face shape, Eye color & shape, Nose, Lips, Skin tone, Hair color/style/length. Do NOT describe the clothing or background. Output a single paragraph."
-                        },
-                        {
-                            role: "user",
-                            content: [{ type: "image_url", image_url: { url: refUrl } }]
-                        }
-                    ],
-                    max_tokens: 300
-                })
-            });
-
-            const visionData = await visionRes.json();
-            visualDescription = visionData.choices?.[0]?.message?.content;
-            
-            // On sauvegarde cette description "ADN" pour toujours
-            if (visualDescription) {
-                console.log("✅ Identité fixée :", visualDescription);
-                await supabase.from("virtual_partners").update({ visual_description: visualDescription }).eq("id", partnerId);
-            }
-        } else {
-            // Sécurité si vraiment aucune image n'existe
-            visualDescription = `A beautiful ${partner.age} year old ${partner.ethnicity} woman with ${partner.hair_color} hair.`;
-        }
+    // Si pas de description ou si elle est "sale", on utilise les données brutes
+    if (!visualDescription || /3d|cartoon|sorry|assist|character/i.test(visualDescription)) {
+         // Fallback simple pour ne pas bloquer
+         visualDescription = `${partner.hair_color} hair, ${partner.eye_color} eyes, ${partner.ethnicity} features`;
     }
 
     // =================================================================
-    // PHASE 2 : GÉNÉRATION DALL-E 3 (Consistance Maximale)
+    // PHASE 2 : PROMPT (Adapté pour gpt-image-1)
     // =================================================================
     
-    // On construit le prompt : [Description Fixe] + [Contexte Variable] + [Style]
-    let fullPrompt = "";
-    // On force un style vestimentaire cohérent si le scénario ne précise rien
-    const style = `wearing ${partner.style || "elegant clothes"}`;
-    
+    // Nettoyage mots interdits
+    let safeFeatures = visualDescription
+        .replace(/3d|render|cgi|character|model|doll|chest|body/gi, "") 
+        .replace(/\d+\s*(years?|yrs?)\s*old/gi, "")
+        .replace(/woman|lady|girl|female/gi, "");
+
+    const subjectIdentity = `a ${partner.age} year old ${partner.ethnicity} woman`;
+    const style = `wearing ${partner.style || "casual stylish clothes"}`;
+
+    let finalPrompt = "";
+
     if (scenarioContext) {
-        // Scène de vie (Date)
-        fullPrompt = `A photo of ${visualDescription}. She is ${style}. 
-        CONTEXT: ${scenarioContext}. 
-        FRAMING: Medium shot or Wide shot showing the environment. 
-        AESTHETIC: Realistic lifestyle photography, natural lighting, high quality 8k.`;
+        finalPrompt = `A cinematic shot of ${subjectIdentity}.
+        VISUAL DETAILS: ${safeFeatures}.
+        OUTFIT: ${style}.
+        ACTIVITY: ${scenarioContext}.
+        FRAMING: Medium shot.
+        AESTHETIC: High resolution, photorealistic, 35mm film grain, soft natural lighting, Fujifilm XT4 style.`; 
     } else {
-        // Selfie / Portrait simple
-        fullPrompt = `A selfie of ${visualDescription}. She is ${style}. Looking at camera, smiling. High quality.`;
+        finalPrompt = `A close-up portrait of ${subjectIdentity}.
+        VISUAL DETAILS: ${safeFeatures}.
+        OUTFIT: ${style}.
+        Looking at camera, slight smile. 
+        AESTHETIC: Professional photography, sharp focus, 8k, studio lighting, highly detailed skin.`;
     }
 
-    console.log("🎨 Génération DALL-E 3 :", fullPrompt);
+    console.log("🎨 PROMPT GPT-IMAGE-1:", finalPrompt);
 
-    const dalleRes = await fetch("https://api.openai.com/v1/images/generations", {
+    // =================================================================
+    // PHASE 3 : GÉNÉRATION (Base64 + gpt-image-1)
+    // =================================================================
+    const imageRes = await fetch("https://api.openai.com/v1/images/generations", {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${OPENAI_API_KEY}` },
         body: JSON.stringify({
-            model: "dall-e-3",
-            prompt: fullPrompt,
+            model: "gpt-image-1", // Ton modèle spécifique
+            prompt: finalPrompt,
             n: 1,
-            size: "1024x1792", // Format PORTRAIT (Vertical) idéal pour les dates (corps entier)
-            quality: "hd",
-            style: "natural"   // Rendu plus réaliste, moins "plastique"
+            size: "1024x1024" // On reste sur du carré ou 1024x1792 si supporté par ce modèle
+            // PAS de 'style', PAS de 'quality', PAS de 'response_format' explicite
         })
     });
 
-    const dalleData = await dalleRes.json();
+    const imageData = await imageRes.json();
     
-    if (dalleData.error) {
-        console.error("DALL-E Error:", dalleData.error);
-        throw new Error(`DALL-E Error: ${dalleData.error.message}`);
+    if (imageData.error) {
+        console.error("API Error:", imageData.error);
+        throw new Error(`GPT-Image Error: ${imageData.error.message}`);
     }
 
-    const tempUrl = dalleData.data[0].url;
+    // RÉCUPÉRATION DU BASE64
+    const b64Json = imageData.data?.[0]?.b64_json;
 
-    // =================================================================
-    // PHASE 3 : SAUVEGARDE STORAGE
-    // =================================================================
-    const imageRes = await fetch(tempUrl);
-    const imageBlob = await imageRes.blob();
+    if (!b64Json) {
+        console.error("Réponse reçue (sans b64_json):", JSON.stringify(imageData));
+        throw new Error("L'API n'a pas renvoyé de champ 'b64_json'.");
+    }
+
+    // CONVERSION BASE64 -> BLOB
+    const binString = atob(b64Json);
+    const len = binString.length;
+    const bytes = new Uint8Array(len);
+    for (let i = 0; i < len; i++) {
+        bytes[i] = binString.charCodeAt(i);
+    }
+    const imageBlob = new Blob([bytes], { type: "image/png" });
+
+    // SAUVEGARDE STORAGE
     const fileName = `${partnerId}/${Date.now()}.png`;
 
     const { error: uploadError } = await supabase.storage
@@ -146,10 +122,12 @@ serve(async (req) => {
 
     const { data: { publicUrl } } = supabase.storage.from('partner_gallery').getPublicUrl(fileName);
 
+    // LOG EN BASE
     await supabase.from('partner_images').insert({
         partner_id: partnerId,
         image_url: publicUrl,
         love_level: partner.love_level || 0,
+        used_prompt: finalPrompt 
     });
 
     return new Response(JSON.stringify({ imageUrl: publicUrl }), { headers: { ...corsHeaders, "Content-Type": "application/json" } });
